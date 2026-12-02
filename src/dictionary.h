@@ -18,9 +18,16 @@ constexpr u8 kEscape = 1;
 constexpr u8 kCapital = 2;
 constexpr int kCodeBits = 14;
 
+// How the word tree is built. kAgglomerative is the default; the others are
+// for comparison, and kNone codes the text without a dictionary.
+enum class WordOrder : u8 { kAgglomerative, kBisect, kFrequency, kAlphabet, kSuffix, kRandom, kNone };
+const char* word_order_name(WordOrder order);
+bool parse_word_order(const char* name, WordOrder& order);
+
 struct DictConfig {
   int max_words = 1 << kCodeBits;
   int min_count = 6;  // occurrences a word needs to enter the dictionary
+  WordOrder order = WordOrder::kAgglomerative;
 };
 
 class Dictionary {
@@ -33,6 +40,9 @@ class Dictionary {
   bool empty() const { return words_.empty(); }
   std::size_t size() const { return words_.size(); }
   const std::string& word(u32 code) const { return words_[std::size_t(by_code_[code])]; }
+  const std::string* find(u32 code) const {  // nullptr for an unused code
+    return code < by_code_.size() && by_code_[code] >= 0 ? &words_[std::size_t(by_code_[code])] : nullptr;
+  }
 
   std::vector<u8> serialize() const;  // each word followed by '\n'
   static bool parse(const u8* p, std::size_t n, Dictionary& d);

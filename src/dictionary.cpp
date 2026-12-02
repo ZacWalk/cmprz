@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <random>
 #include <unordered_map>
 
 namespace cz {
@@ -98,6 +99,64 @@ std::vector<float> usage_vectors(const std::vector<u8>& in, const std::vector<st
     }
   }
   return counts;
+}
+
+// Top-down alternative: splits items[lo, lo + n) into halves of similar usage
+// (the first half rounded up goes left), then each half the same way.
+void bisect(std::vector<int>& items, std::size_t lo, std::size_t n, int bits, const std::vector<float>& x) {
+  if (n <= 1 || bits == 0) return;
+  const auto first = items.begin() + std::ptrdiff_t(lo), last = first + std::ptrdiff_t(n);
+  std::vector<double> mean(kDim, 0.0), v(kDim), w(kDim);
+  for (auto it = first; it != last; ++it)
+    for (int j = 0; j < kDim; ++j) mean[j] += x[std::size_t(*it) * kDim + j];
+  for (double& m : mean) m /= double(n);
+  auto normalise = [](std::vector<double>& a) {
+    double s = 0;
+    for (double t : a) s += t * t;
+    s = std::sqrt(s);
+    if (s > 0)
+      for (double& t : a) t /= s;
+  };
+  for (int j = 0; j < kDim; ++j) v[j] = double((j * 7919) % 31) - 15.0;
+  normalise(v);
+  for (int iter = 0; iter < 6; ++iter) {  // power iteration: the main direction of variation
+    std::fill(w.begin(), w.end(), 0.0);
+    for (auto it = first; it != last; ++it) {
+      const float* r = &x[std::size_t(*it) * kDim];
+      double d = 0;
+      for (int j = 0; j < kDim; ++j) d += (r[j] - mean[j]) * v[j];
+      for (int j = 0; j < kDim; ++j) w[j] += d * (r[j] - mean[j]);
+    }
+    v.swap(w);
+    normalise(v);
+  }
+  std::vector<std::pair<double, int>> proj(n);
+  auto split_along = [&](const std::vector<double>& dir) {
+    std::size_t k = 0;
+    for (auto it = first; it != last; ++it) {
+      const float* r = &x[std::size_t(*it) * kDim];
+      double d = 0;
+      for (int j = 0; j < kDim; ++j) d += r[j] * dir[j];
+      proj[k++] = {d, *it};
+    }
+    std::sort(proj.begin(), proj.end());
+    k = 0;
+    for (auto it = first; it != last; ++it) *it = proj[k++].second;
+  };
+  split_along(v);
+  const std::size_t left = (n + 1) / 2;
+  for (int round = 0; round < 2; ++round) {  // balanced 2-means
+    std::fill(v.begin(), v.end(), 0.0);
+    std::size_t k = 0;
+    for (auto it = first; it != last; ++it, ++k) {
+      const float* r = &x[std::size_t(*it) * kDim];
+      const double s = k < left ? -1.0 / double(left) : 1.0 / double(n - left);
+      for (int j = 0; j < kDim; ++j) v[j] += s * r[j];
+    }
+    split_along(v);
+  }
+  bisect(items, lo, left, bits - 1, x);
+  bisect(items, lo + left, n - left, bits - 1, x);
 }
 
 // Builds the word tree bottom-up: Ward merging of usage vectors, with at most
@@ -299,11 +358,47 @@ Dictionary build_dictionary(const std::vector<u8>& in, const DictConfig& cfg) {
   for (auto& r : ranked) words.push_back(std::move(r.second));
   if (words.empty()) return Dictionary();
 
+  std::vector<int> order(words.size());
+  for (std::size_t i = 0; i < order.size(); ++i) order[i] = int(i);
+  switch (cfg.order) {
+    case WordOrder::kAgglomerative:
+      order = agglomerate(usage_vectors(in, words), int(words.size()));
+      break;
+    case WordOrder::kBisect:
+      bisect(order, 0, order.size(), kCodeBits, usage_vectors(in, words));
+      break;
+    case WordOrder::kAlphabet:
+      std::sort(order.begin(), order.end(), [&](int a, int b) { return words[a] < words[b]; });
+      break;
+    case WordOrder::kSuffix:
+      std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return std::lexicographical_compare(words[a].rbegin(), words[a].rend(), words[b].rbegin(), words[b].rend());
+      });
+      break;
+    case WordOrder::kRandom:
+      std::shuffle(order.begin(), order.end(), std::mt19937(1));
+      break;
+    default:  // kFrequency keeps the ranking
+      break;
+  }
   std::vector<std::string> sorted;
   sorted.reserve(words.size());
-  for (const int i : agglomerate(usage_vectors(in, words), int(words.size())))
-    sorted.push_back(std::move(words[std::size_t(i)]));
+  for (const int i : order) sorted.push_back(std::move(words[std::size_t(i)]));
   return Dictionary(std::move(sorted));
+}
+
+const char* word_order_name(WordOrder order) {
+  static const char* const kNames[] = {"agglo", "bisect", "freq", "alpha", "suffix", "random", "none"};
+  return kNames[int(order)];
+}
+
+bool parse_word_order(const char* name, WordOrder& order) {
+  for (int i = 0; i <= int(WordOrder::kNone); ++i)
+    if (std::string(name) == word_order_name(WordOrder(i))) {
+      order = WordOrder(i);
+      return true;
+    }
+  return false;
 }
 
 }  // namespace cz
